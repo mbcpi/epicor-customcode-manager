@@ -616,4 +616,7 @@ function directiveToCanonicalText(bodyXml) {
     return out.join('\n');
 }
 
-module.exports = { parseDirective, summarizeFlow, looksLikeFlowXaml, isCustomCodeWidget, setNodeCode, setRaiseExceptionMessage, setNodeAttrs, setConditionChildren, setInvokeFunctionAction, setActionField, directiveToCanonicalText };
+// The document back as text, for flow.js.
+const serialize = doc => new XMLSerializer().serializeToString(doc);
+
+module.exports = { serialize, parseDirective, summarizeFlow, looksLikeFlowXaml, isCustomCodeWidget, setNodeCode, setRaiseExceptionMessage, setNodeAttrs, setConditionChildren, setInvokeFunctionAction, setActionField, directiveToCanonicalText };

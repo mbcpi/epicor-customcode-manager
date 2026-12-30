@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BpmClient = void 0;
+const bigJson = require('./bigJson');
 
 // DirectiveType constants
 const DIRECTIVE_TYPE = {
@@ -82,6 +83,12 @@ exports.xmlEncode = xmlEncode;
 // Returns { code, hasCustomCode }
 function extractBpmCode(body) {
     if (!body) return { code: '', hasCustomCode: false };
+    // The Kinetic BPM designer saves a JSON model instead of XAML.
+    const flow = require('./flow');
+    if (flow.model(body)) {
+        const first = flow.firstCode(body);
+        return first ? { code: first.code, hasCustomCode: true } : { code: '', hasCustomCode: false };
+    }
     const idx = body.indexOf('CustomCodeAction');
     if (idx < 0) return { code: '', hasCustomCode: false };
     // Find Code=" attribute
@@ -109,6 +116,12 @@ exports.extractBpmCode = extractBpmCode;
 
 // Replace C# code in BpDirective.Body XAML (raw string, no parse/stringify)
 function replaceBpmCode(body, newCode) {
+    const flow = require('./flow');
+    if (flow.model(body)) {
+        const first = flow.firstCode(body);
+        if (!first) throw new Error('No custom-code step in this directive');
+        return flow.setNodeCode(body, first.id, newCode);
+    }
     const idx = body.indexOf('CustomCodeAction');
     if (idx < 0) throw new Error('No CustomCodeAction found in directive body');
     const codeAttr = 'Code="';
@@ -139,114 +152,6 @@ function formatBpmBodyXaml(body) {
     return String(body).replace(/></g, '>\n<');
 }
 exports.formatBpmBodyXaml = formatBpmBodyXaml;
-
-// Find a BpDirective row in the raw tableset by DirectiveID,
-// replace its Code= attribute in Body, and set RowMod to "U".
-// Returns the modified raw tableset string.
-function updateRawBpmDirective(rawTableset, directiveId, newCode) {
-    // Find the BpDirective array
-    const arrayNeedle = '"BpDirective":[';
-    const arrayPropIdx = rawTableset.indexOf(arrayNeedle);
-    if (arrayPropIdx < 0) throw new Error('BpDirective array not found in raw tableset');
-
-    const arrayStart = rawTableset.indexOf('[', arrayPropIdx);
-    const idNeedle = `"DirectiveID":"${directiveId}"`;
-
-    let cursor = arrayStart + 1;
-    while (cursor < rawTableset.length) {
-        const objStart = rawTableset.indexOf('{', cursor);
-        if (objStart < 0) break;
-
-        // Find matching closing brace, respecting strings
-        let depth = 0;
-        let inStr = false;
-        let esc = false;
-        let objEnd = -1;
-        for (let i = objStart; i < rawTableset.length; i++) {
-            const ch = rawTableset[i];
-            if (inStr) {
-                if (esc) { esc = false; continue; }
-                if (ch === '\\') { esc = true; continue; }
-                if (ch === '"') { inStr = false; }
-                continue;
-            }
-            if (ch === '"') { inStr = true; continue; }
-            if (ch === '{') depth++;
-            else if (ch === '}') {
-                depth--;
-                if (depth === 0) { objEnd = i; break; }
-            }
-        }
-        if (objEnd < 0) throw new Error('Malformed BpDirective object in raw tableset');
-        const objStr = rawTableset.slice(objStart, objEnd + 1);
-
-        if (objStr.includes(idNeedle)) {
-            // Found the right directive row.
-            // The Body field is a JSON-encoded string inside the raw JSON, so its
-            // inner XAML quotes appear as \" (one backslash + quote).
-            // Strategy: find the Body string value boundaries, JSON.parse just that
-            // value to get real XAML, do the code replacement, JSON.stringify back,
-            // then splice into the object string.
-
-            const bodyKey = '"Body":"';
-            const bodyKeyIdx = objStr.indexOf(bodyKey);
-            if (bodyKeyIdx < 0) throw new Error('Body field not found in BpDirective row');
-
-            // Walk the JSON string value to find its end
-            const valueStart = bodyKeyIdx + bodyKey.length; // points to first char of value
-            let i = valueStart;
-            let escaped = false;
-            while (i < objStr.length) {
-                const ch = objStr[i];
-                if (escaped) { escaped = false; i++; continue; }
-                if (ch === '\\') { escaped = true; i++; continue; }
-                if (ch === '"') break; // end of string value
-                i++;
-            }
-            if (i >= objStr.length) throw new Error('Body string value did not terminate');
-            const valueEnd = i; // index of closing quote
-
-            // Extract the raw JSON string literal (with surrounding quotes) and parse it
-            const bodyJsonLiteral = '"' + objStr.slice(valueStart, valueEnd) + '"';
-            let bodyXaml;
-            try {
-                bodyXaml = JSON.parse(bodyJsonLiteral);
-            } catch (e) {
-                throw new Error('Failed to JSON-parse Body value: ' + e.message);
-            }
-
-            // Do the XAML-level Code= replacement on the decoded string
-            const newBodyXaml = replaceBpmCode(bodyXaml, newCode);
-
-            // Re-encode back to a JSON string literal (without surrounding quotes)
-            const newBodyEncoded = JSON.stringify(newBodyXaml).slice(1, -1);
-
-            // Build the modified object string with the new Body
-            const newObjBody = objStr.slice(0, valueStart) + newBodyEncoded + objStr.slice(valueEnd);
-
-            // Epicor requires the original row (RowMod:"") immediately followed by
-            // the updated row (RowMod:"U"). Insert original unchanged, then modified.
-            // The original objStr already has RowMod:"" so we just prepend it.
-            let result = rawTableset.slice(0, objStart) + objStr + ',' + newObjBody + rawTableset.slice(objEnd + 1);
-
-            // Set RowMod "U" on the SECOND copy (the modified one) using BitFlag anchor.
-            // The first occurrence of BitFlag/RowMod"" belongs to the original copy —
-            // we want the second occurrence, which starts at objStart + objStr.length + 1.
-            const rowModTarget = '"BitFlag":0,"RowMod":""';
-            const rowModReplacement = '"BitFlag":0,"RowMod":"U"';
-            const searchFrom = objStart + objStr.length + 1; // skip past the original copy
-            const searchTo = searchFrom + newObjBody.length;
-            const rmIdx = result.indexOf(rowModTarget, searchFrom);
-            if (rmIdx < 0 || rmIdx > searchTo) {
-                throw new Error(`BitFlag/RowMod anchor not found for directive ${directiveId}`);
-            }
-            return result.slice(0, rmIdx) + rowModReplacement + result.slice(rmIdx + rowModTarget.length);
-        }
-        cursor = objEnd + 1;
-    }
-    throw new Error(`Directive ${directiveId} not found in raw tableset`);
-}
-exports.updateRawBpmDirective = updateRawBpmDirective;
 
 // The "returnObj" object of a raw REST response, as a raw string. Unlike a
 // greedy regex this stops at the matching brace, so trailing "parameters"
@@ -401,6 +306,65 @@ class BpmClient {
         return v && typeof v === 'object' ? v : null;
     }
 
+    // The method tableset with SysRevIDs kept exact, for saving back.
+    async getExact(source, bpMethodCode) {
+        const v = bigJson.parse(await this.getBpmMethodRaw(source, bpMethodCode));
+        return v.returnObj || v;
+    }
+
+    // Save a tableset. Returns Epicor's errors ([] = saved).
+    async update(tableset) {
+        const res = await this.updateBpmRaw(bigJson.stringify(tableset));
+        return (res?.returnObj?.BpMessageSvc || []).filter(m => m.Severity > 1).map(m => m.Message);
+    }
+
+    // Replace one directive's Body. makeBody gets the current one. Epicor wants
+    // the original row followed by its changed copy.
+    async saveBody(source, bpMethodCode, directiveId, makeBody) {
+        const ts = await this.getExact(source, bpMethodCode);
+        const i = (ts.BpDirective || []).findIndex(d => String(d.DirectiveID).toLowerCase() === String(directiveId).toLowerCase());
+        if (i < 0) throw new Error(`Directive ${directiveId} not found on ${bpMethodCode}`);
+        const row = ts.BpDirective[i];
+        ts.BpDirective.splice(i + 1, 0, { ...row, Body: makeBody(String(row.Body || '')), RowMod: 'U' });
+        const errors = await this.update(ts);
+        if (errors.length) throw new Error(errors.join('; '));
+    }
+
+    // A blank directive added to the method's tableset (RowMod "A").
+    async getNewDirective(tableset, source, bpMethodCode, directiveType) {
+        const raw = await this.requestRaw(this.getBpmUrl('GetNewBpDirectiveEx'),
+            bigJson.stringify({ ds: tableset, source, bpMethodCode, directiveType }));
+        return bigJson.parse(raw)?.parameters?.ds || null;
+    }
+
+    async getDirectiveGroups(sources = '') {
+        const res = await this.request(this.getBpmUrl('GetDirectiveGroups'), { sources });
+        return (res?.returnObj || []).filter(g => typeof g === 'string' && g.trim());
+    }
+
+    // Compile-check without saving. Epicor answers null for clean code, so an
+    // empty list means it passed and a missing answer is an error.
+    async checkSnippet(code, definition, isCondition = false) {
+        const res = await this.request(this.getBpmUrl('ValidateCustomCode'), {
+            codeSnippetWithScope: JSON.stringify({ Code: code, IsCondition: isCondition }),
+            functionDefinition: JSON.stringify(definition),
+            isAsync: false,
+        });
+        const box = res && typeof res === 'object' ? [res.returnObj, res.parameters].find(o => o && 'diagnostics' in o) : null;
+        if (!box) throw new Error('ValidateCustomCode gave no answer');
+        // Function spans count from 0, directive spans from 1.
+        const shift = definition.FunctionKind === 3 ? 1 : 0;
+        return (box.diagnostics || []).map(d => {
+            const at = d.Span && d.Span.start;
+            return {
+                severity: d.Severity === 0 || d.Severity === 1 ? 'warning' : 'error',
+                message: [d.Code, d.Message].filter(Boolean).join(': '),
+                line: at && at.line != null ? Math.max(1, at.line + shift) : d.Line ?? null,
+                column: at && at.column != null ? at.column + 1 : null,
+            };
+        });
+    }
+
     // ── Validate custom code (syntax check without saving) ──
     async validateCustomCode(code, functionDefinition) {
         const codeSnippetWithScope = JSON.stringify({ Code: code, IsCondition: false });
@@ -451,3 +415,55 @@ function buildFunctionDefinition(method, args) {
     };
 }
 exports.buildFunctionDefinition = buildFunctionDefinition;
+
+// The same for a data directive: its table's changed rows instead of a method's
+// arguments. Null when Epicor didn't send the table's columns.
+function buildDataDefinition(bpMethodCode, directiveId, method, args) {
+    const [product, table] = String(bpMethodCode).split('.');
+    const list = (args || []).filter(a => a.TypeInfo)
+        .map(a => ({ Name: a.BpArgumentName, Type: a.TypeInfo, TypeName: '@EFTABLE@', Direction: 2, Kind: 3 }));
+    if (!table || !list.length) return null;
+    return {
+        FunctionKind: 2,
+        Target: {
+            kind: 1, id: bpMethodCode, alias: `${product.toUpperCase()}.${table}`,
+            productCode: { value: product }, name: table, method: '', hasRootTransaction: false,
+        },
+        SupportsAdvancedFeatures: true,
+        SupportsDbAccessInCode: 0,
+        DebugMode: (method && method.DebugMode) || false,
+        Arguments: list,
+        LocalVariables: [],
+        CustomReferences: [],
+        EfxLibrary: null,
+        EfxCurrentFunctionId: directiveId,
+    };
+}
+exports.buildDataDefinition = buildDataDefinition;
+
+// What ValidateCustomCode needs for a directive, or null when it can't check it
+// (updatable BAQ directives, or a method Epicor didn't describe).
+function definitionFor(source, tableset, directiveId) {
+    const method = tableset?.BpMethod?.[0];
+    if (!method) return null;
+    const args = tableset.BpArgument || [];
+    if (source === 'BO') return buildFunctionDefinition(method, args);
+    if (source === 'DB') return buildDataDefinition(method.BpMethodCode, directiveId, method, args);
+    return null;
+}
+exports.definitionFor = definitionFor;
+
+// Body of a directive with one custom-code widget, as Kinetic's designer saves
+// it. stepId is any GUID.
+function customCodeBody(stepId, code) {
+    return `<DirectiveDefinition2 xmlns="clr-namespace:Ice.Lib.Bpm.Model;assembly=Ice.Lib.Bpm.Shared" xmlns:icbb="clr-namespace:Ice.Contracts.BO.BpMethod;assembly=Ice.Contracts.BO.BpMethod" xmlns:ilbma="clr-namespace:Ice.Lib.Bpm.Model.Actions;assembly=Ice.Lib.Bpm.Shared" xmlns:scg="clr-namespace:System.Collections.Generic;assembly=System.Private.CoreLib" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" AdditionalUsings="{x:Null}" Version="3"><DirectiveDefinition2.AdditionalReferences><scg:List x:TypeArguments="icbb:ReferencesGroup" Capacity="0" /></DirectiveDefinition2.AdditionalReferences><DirectiveDefinition2.Nodes><x:Reference>__ReferenceID0</x:Reference></DirectiveDefinition2.Nodes><DirectiveDefinition2.StartNode><DirectiveStep Next="{x:Null}" x:Name="__ReferenceID0" DisplayName="Execute Custom Code 0" Id="${xmlEncode(stepId)}"><DirectiveStep.Action><ilbma:CustomCodeAction PrimaryTable="{x:Null}" Code="${xmlEncode(code)}" ExecutionRule="OnceForAllMatching" Id="0" IsAsync="False" RecordMode="Nothing" TerminateOnError="False" ValidationState="Valid" /></DirectiveStep.Action><DirectiveStep.VisualProperties><VisualPropertiesStorage><x:Double x:Key="ElementX">230</x:Double><x:Double x:Key="ElementY">76</x:Double><TextNote Text="{x:Null}" x:Key="Note" Background="Yellow" IsExpanded="False" X="0" Y="0" /></VisualPropertiesStorage></DirectiveStep.VisualProperties></DirectiveStep></DirectiveDefinition2.StartNode><DirectiveDefinition2.Variables><scg:List x:TypeArguments="DirectiveVariable2" Capacity="0" /></DirectiveDefinition2.Variables><DirectiveDefinition2.VisualProperties><VisualPropertiesStorage><x:Int32 x:Key="Ice.UI.Bpm.Designer.Plugins.CustomCodeActionViewModelInstanceCounter">1</x:Int32><x:Boolean x:Key="ExtensionTablesAllowed">False</x:Boolean><x:Double x:Key="ElementX">10</x:Double><x:Double x:Key="ElementY">10</x:Double><TextNote Text="{x:Null}" x:Key="Note" Background="Yellow" IsExpanded="False" X="0" Y="0" /><LinkProperties x:Key="ExitLink" DestinationConnectorId="7" SourceConnectorId="10"><LinkProperties.Points><Point>130,55</Point><Point>230,121</Point></LinkProperties.Points></LinkProperties></VisualPropertiesStorage></DirectiveDefinition2.VisualProperties></DirectiveDefinition2>`;
+}
+exports.customCodeBody = customCodeBody;
+
+// "In-Tran" -> 0. Undefined for a type the source hasn't got.
+function typeFromName(source, label) {
+    const want = String(label || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+    const hit = Object.entries(TYPE_LABELS[source] || {}).find(([, l]) => l.toLowerCase() === want);
+    return hit ? Number(hit[0]) : undefined;
+}
+exports.typeFromName = typeFromName;

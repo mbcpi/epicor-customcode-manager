@@ -129,7 +129,8 @@ async function push(entry, mutate) {
 // the .cs editor a double-click opens, which may outlive the panel itself.
 async function pushNodeCode(host, nodeId, code) {
     const xaml = await host.loadXaml();
-    const newXaml = setNodeCode(xaml, nodeId, code);
+    // flow.js also handles directives the Kinetic designer saved as JSON.
+    const newXaml = require('./flow').setNodeCode(xaml, nodeId, code);
     await host.saveXaml(newXaml);
     const entry = panels.get(host.key);
     if (entry) {

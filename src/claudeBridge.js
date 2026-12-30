@@ -21,7 +21,7 @@ const os = require("os");
 
 const ID_RE = /^[A-Za-z0-9-]{8,64}$/;
 const REQ_RE = /^([A-Za-z0-9-]{8,64})\.json$/;
-const LEVELS = ["off", "read", "write", "risky"];
+const ASK_LIMIT_MS = 5 * 60 * 1000; // the MCP server stops waiting around then
 const MAX_AGE_MS = 10 * 60 * 1000;
 const CLIENT_WAIT_MS = 20 * 1000;
 // Requests already in the folder when we start watching it are held this long.
@@ -35,14 +35,8 @@ const REQUEST_DIR = "_claude";
 const EXTENSION_ID = "cpi.epicor-efx-manager"; // fallback; the live id comes from context.extension
 const auth = require("./auth");
 const updater = require("./updater");
+const { TITLE, permissionsOf, legacyLevel, strictest } = require("./permissions");
 
-function levelOf(profile) {
-    const v = profile && profile.claudeAccess;
-    return LEVELS.includes(v) ? v : "off";
-}
-function atLeast(level, need) {
-    return LEVELS.indexOf(level) >= LEVELS.indexOf(need);
-}
 function writeJsonAtomic(file, obj) {
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf-8");
@@ -97,7 +91,9 @@ class ClaudeBridge {
             name: p.name,
             serverUrl: p.serverUrl || "",
             companies: p.companies || [],
-            claudeAccess: levelOf(p),
+            allCompaniesId: p.allCompaniesId,
+            permissions: permissionsOf(p),
+            claudeAccess: legacyLevel(permissionsOf(p)), // only for an MCP server older than the switches
             authType: p.authType === "entra" ? "entra" : "basic",
             root: this.api.profileRootNoPrompt(p.name),
         }));
@@ -230,7 +226,7 @@ class ClaudeBridge {
                 ? { ok: false, error: `Request file is not valid JSON: ${parseError}` }
                 : await this.run(id, req);
         } catch (e) {
-            outcome = { ok: false, error: e.message || String(e), ...(e.needsDemote ? { needsDemote: e.needsDemote } : {}) };
+            outcome = { ok: false, error: e.message || String(e) };
         }
         let mcpNotice = null;
         try { mcpNotice = updater.mcpOutdated(this.context, req && req.mcpVersion); } catch { /* never block a request on this */ }
@@ -264,23 +260,65 @@ class ClaudeBridge {
             return { ok: false, error: `Request is for profile "${req.profile}" but the active profile is "${activeName}". Claude never switches profiles implicitly — use switch_profile.` };
         }
         const profile = this.api.getActiveProfile();
-        const level = levelOf(profile);
-        if (!atLeast(level, op.level) || level === "off") {
-            return { ok: false, error: `Claude access for profile "${activeName}" is "${level}"; ${req.op} needs "${op.level}". Change it in VS Code: EFx: Manage Profiles → Edit Profile.` };
-        }
         if (op.needsClient !== false && !this.api.getClient()) {
             return { ok: false, error: `Profile "${activeName}" is not connected (no stored password?). Open EFx: Manage Profiles in VS Code.` };
         }
-        const data = await op.run(req.args || {}, { profile, level, id, levelOf, atLeast });
+        const args = req.args && typeof req.args === "object" ? req.args : {};
+        const gate = await this.check(req.op, op, args, profile);
+        if (gate.error) return { ok: false, error: gate.error };
+        const data = await op.run(args, { profile, id, allowDemote: gate.allowDemote });
         const ok = data && typeof data.ok === "boolean" ? data.ok : true;
         return { ok, result: data };
+    }
+
+    // Every switch the call uses, on whichever profile it touches. The strictest
+    // one wins, and there's at most one question per call.
+    async check(name, op, args, active) {
+        const needs = [];
+        const preview = !!op.preview && args.preview === true;
+        const own = (op.on && op.on(args)) || active.name;
+        needs.push({ profile: own, action: preview ? "read" : op.action });
+        for (const n of (op.needs ? op.needs(args) : [])) {
+            if (preview && !(n.action === "read" && n.profile)) continue;
+            needs.push({ profile: n.profile || own, action: n.action });
+        }
+        let promoted = [];
+        if (op.libraries && !preview) {
+            const ids = new Set(op.libraries(args).filter(Boolean).map(x => x.toLowerCase()));
+            if (ids.size) promoted = (await this.api.getClient().getLibraryList()).filter(l => l.Published && ids.has(String(l.LibraryID).toLowerCase())).map(l => l.LibraryID);
+            if (promoted.length) needs.push({ profile: own, action: "promote" });
+        }
+        const profiles = this.api.getProfiles();
+        const values = [];
+        for (const n of needs) {
+            const p = profiles.find(x => x.name === n.profile);
+            if (!p) return { error: `Profile "${n.profile}" not found` };
+            const v = permissionsOf(p)[n.action];
+            if (v === "disallow") {
+                return { error: `${TITLE.get(n.action)} is turned off for ${n.profile} in VS Code (EFx: Manage Profiles).${promoted.length && n.action === "promote" ? ` ${promoted.join(", ")} is promoted, and changing it means demoting it.` : ""} Nothing was changed.` };
+            }
+            values.push(v);
+        }
+        if (strictest(values) === "ask" && !op.quiet) {
+            const why = [...new Set(needs.filter((_, i) => values[i] === "ask").map(n => `${TITLE.get(n.action)} on ${n.profile}`))];
+            const detail = [
+                ...why,
+                ...(promoted.length ? [`${promoted.join(", ")} is promoted: demoted for this, then promoted again.`] : []),
+                "", describeArgs(args),
+            ].join("\n");
+            const asked = Date.now();
+            const yes = await vscode.window.showWarningMessage(`Claude: ${name} on ${active.name}?`, { modal: true, detail }, "Allow");
+            if (yes !== "Allow") return { error: "The user said no in VS Code. Nothing was changed." };
+            if (Date.now() - asked > ASK_LIMIT_MS) return { error: "The answer came after the request timed out. Nothing was changed, so ask again." };
+        }
+        return { allowDemote: promoted.length > 0 };
     }
 
     notify(result) {
         const op = this.ops[result.op];
         const summary = result.result && result.result.summary;
         const text = `Claude: ${result.op || "request"} on ${result.profile || "?"} — ${result.ok ? (summary || "done") : (summary || result.error || "failed")}`;
-        if (op && op.level !== "read") {
+        if (op && op.action !== "read") {
             (result.ok ? vscode.window.showInformationMessage : vscode.window.showWarningMessage)(text);
         } else {
             vscode.window.setStatusBarMessage(text, 6000);
@@ -288,4 +326,12 @@ class ClaudeBridge {
     }
 }
 
-module.exports = { ClaudeBridge, LEVELS, levelOf, atLeast, BRIDGE_FILE, REQUEST_DIR, ID_RE };
+// What the question shows: the call's arguments, long ones cut short.
+function describeArgs(args) {
+    return Object.entries(args).map(([k, v]) => {
+        const t = typeof v === "string" ? v : JSON.stringify(v);
+        return `${k}: ${t.length > 400 ? `${t.slice(0, 400)}… (${t.length} characters)` : t}`;
+    }).join("\n").slice(0, 2500);
+}
+
+module.exports = { ClaudeBridge, BRIDGE_FILE, REQUEST_DIR, ID_RE };

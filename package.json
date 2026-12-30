@@ -2,7 +2,7 @@
 	"name": "epicor-efx-manager",
 	"displayName": "Epicor EFx Manager",
 	"description": "Pull, edit, push, and execute Epicor Kinetic EFx Functions from VS Code",
-	"version": "1.0.9",
+	"version": "1.1.0",
 	"license": "MIT",
 	"icon": "images/icon.png",
 	"galleryBanner": {
@@ -523,11 +523,17 @@
 								},
 								"description": "Allowed company codes for this profile"
 							},
-							"claudeAccess": {
+							"allCompaniesId": {
 								"type": "string",
-								"enum": ["off", "read", "write", "risky"],
-								"default": "off",
-								"description": "What Claude may do through the EFx MCP server while this profile is active. Set via EFx: Manage Profiles → Edit Profile; Claude can never change it."
+								"description": "Tenant ID Epicor stamps on all-company Kinetic layers (e.g. T_12345). New PUBLISH layers get it"
+							},
+							"permissions": {
+								"type": "object",
+								"description": "What Claude may do through the EFx MCP server while this profile is active: allow, ask or disallow per action. Set in EFx: Manage Profiles; Claude can never change it.",
+								"additionalProperties": {
+									"type": "string",
+									"enum": ["allow", "ask", "disallow"]
+								}
 							},
 							"authType": {
 								"type": "string",

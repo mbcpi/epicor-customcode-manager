@@ -132,6 +132,7 @@ Click the **gear icon** in the EFx Libraries toolbar, or run `EFx: Manage Profil
 - Username and password
 - API key (optional)
 - Company selection — the extension will attempt to auto-discover companies you have access to
+- All Companies tenant ID (optional) — the ID Epicor stamps on all-company Kinetic layers, e.g. `T_12345`. New `PUBLISH` layers get it
 
 ### 2. Browse Libraries
 
@@ -186,7 +187,17 @@ Expand any library's **Tables** group to see its table references. Hover a table
 
 ## Using with Claude (MCP server)
 
-The `mcp/` folder holds an MCP server that lets Claude (Claude Desktop, and Cowork sessions linked to your computer) drive this extension: list, search, pull, compare, push, create/delete functions, references, signatures, execute, profiles, and (if allowed) promote/demote.
+The `mcp/` folder holds an MCP server that lets Claude (Claude Desktop, and Cowork sessions linked to your computer) drive this extension:
+
+| Area | Tools |
+|---|---|
+| Functions | list, get, search, pull, `check_function` (compile without saving), push from files or `push_code`, create, delete, signatures, references, execute |
+| Libraries | create, delete, regenerate, promote/demote, `snapshot_library`, `restore_library`, `sync_library` (whole library or some functions from another profile, with everything they need), `rebuild_library` (one Solution Workbench left read-only) |
+| Widget flows | `get_flow`, `push_widgets` for their C#, `edit_flow` for their settings (functions and directives) |
+| BPMs | list, pull, `validate_directive`, push, `new_directive`, `apply_directive`, groups |
+| Kinetic layers | list, get, save as draft, preview, `new_layer`, `rev_layer`, `apply_layer`, `compare_layers`, `publish_layer` |
+| BAQs | `list_baqs`, `get_baq`, `run_baq` |
+| Profiles | status, switch, create, edit, delete |
 
 **The extension still makes every Epicor call.** The MCP server never sees a password or API key — it writes a request file, the extension runs it, and the result file comes back to Claude as the tool result.
 
@@ -201,19 +212,29 @@ The `mcp/` folder holds an MCP server that lets Claude (Claude Desktop, and Cowo
 
 ### Guards
 
-- **Per-profile access level** (`claudeAccess`), set only in **EFx: Manage Profiles → Edit Profile** — Claude can never change it, and profiles Claude creates start at `off`:
+- **Per-profile permissions**, set only in **EFx: Manage Profiles → Integrations**. Claude can never change them, and profiles Claude creates start with everything on Disallow. Each action is **Allow** (runs), **Ask** (VS Code shows a question every time) or **Disallow** (refused):
 
-  | Level | Allows |
+  | Switch | Covers |
   |---|---|
-  | `off` (default) | nothing |
-  | `read` | list, get, search, pull to disk, list/pull BPM directives, compare profiles |
-  | `write` | + push functions/directives, new/delete function, new library, references, signatures, regenerate, execute, switch profile/company, create/edit/delete profiles |
-  | `risky` | + promote/demote libraries |
+  | Read and pull | list, get, search, pull, compare, check, preview |
+  | Push code | push functions, directives and widgets, flow settings, references, signatures, sync, restore |
+  | Execute functions | `execute_function` |
+  | Promote / demote | promote, demote, and any change to a promoted library |
+  | Create functions, libraries and BPMs | new function, library, directive |
+  | Delete functions and libraries | delete function or library, rebuild |
+  | Save layer drafts | save, new, rev and apply layer |
+  | Publish layers | `publish_layer` |
+  | Overwrite newer Epicor changes | `force: true` on a push or layer save |
+  | Run BAQs | `run_baq` |
+  | Edit profiles | create, edit, delete profiles, set secrets |
 
-- Every request names a profile and must match the **active** profile. Claude switches only with `switch_profile`, and only to a profile whose access isn't `off`. `compare` needs at least `read` on both profiles.
+  A call that needs several switches uses the strictest one and asks at most once. Copying from another profile needs Read there. Profiles from before 1.1.0 keep what their old level allowed.
+- Every request names a profile and must match the **active** profile. Claude switches only with `switch_profile`.
+- **Someone else's changes:** a push is refused when Epicor changed since the file was pulled, unless it's forced. Records live in `<profile folder>/_base/`.
 - Request ids must match `^[A-Za-z0-9-]{8,64}$`. A link alone does nothing: the request file must exist in the active profile's `_claude` folder (a web page can open the link but can't write that file). Requests older than 10 minutes are refused.
-- **Promoted libraries:** a change to one comes back as `needsDemote` instead of running, so Claude asks you first. If you say yes, Claude retries with `allowDemote: true` (needs `risky`): the library is demoted, changed, and **always** re-promoted afterwards — even if the change failed. A failed re-promote is reported loudly. Callers of the library fail for the few seconds it's demoted.
-- **Locked (frozen, not promoted) libraries** are refused, and so is any file **open in VS Code with unsaved edits** that differ from disk (whitespace and the header don't count).
+- **Promoted libraries** need the Promote / demote switch. The library is demoted, changed, and **always** promoted again, even if the change failed. A failed re-promote is reported loudly. Callers of the library fail for the few seconds it's demoted.
+- **Frozen but not promoted** (what Solution Workbench leaves) is refused; `rebuild_library` fixes those. So is any file **open in VS Code with unsaved edits** that differ from disk.
+- **Whole-library changes** (`sync_library`, `restore_library`, `rebuild_library`) take `preview: true`, snapshot the library first and read it back afterwards.
 - Before a push, delete or signature change, the server version is backed up to `<profile folder>/_backup/<timestamp>/`.
 - Passwords and API keys are typed by you into a VS Code input box (`create_profile`, `set_profile_secret`) and go straight to SecretStorage.
 
@@ -223,7 +244,7 @@ Several functions in one library are saved in **one** `Utilities.ApplyChangesWit
 
 ### Setup
 
-1. **Allow a profile:** EFx: Manage Profiles → Edit Profile → last step, *Claude access*.
+1. **Allow a profile:** EFx: Manage Profiles → *Integrations*, then pick Allow, Ask or Disallow for each action.
 2. **Install the server in Claude Desktop:** download `epicor-efx-manager-<version>.mcpb` from the [latest release](https://github.com/mbcpi/epicor-customcode-manager/releases/latest) and double-click it (or drag it into Claude Desktop → Settings → Extensions). Node ships with Claude Desktop — nothing else to install. Cowork sessions linked to that computer get the tools too.
 3. **Or run it from source** (for development): `cd mcp && npm install`, then add it to `claude_desktop_config.json` and restart Claude Desktop:
    ```json
@@ -242,7 +263,7 @@ Several functions in one library are saved in **one** `Utilities.ApplyChangesWit
 ### Troubleshooting
 
 - *"VS Code didn't pick up the request"* — VS Code isn't running with the extension, the active profile differs, or the URI prompt is waiting.
-- *"Claude access … is off"* — enable it for that profile in the profile editor.
+- *"… is turned off for …"* — change that switch for the profile in EFx: Manage Profiles → Integrations.
 - *"No result after Ns"* — the op is still running or waiting on a prompt in VS Code; check VS Code before retrying.
 
 ---
@@ -267,7 +288,7 @@ Settings are managed through profiles rather than VS Code settings directly. The
 | `efx.activeProfile` | Name of the currently active profile |
 | `efx.activeCompany` | Currently selected company |
 
-Each profile also carries `claudeAccess` (`off` / `read` / `write` / `risky`) — see *Using with Claude*.
+Each profile also carries `permissions` (allow / ask / disallow per action) — see *Using with Claude*.
 
 ---
 
@@ -280,6 +301,20 @@ BPM directive code follows the same pattern under `.efx/bpm/{BpMethodCode}/{Dire
 ---
 
 ## Changelog
+
+### 1.1.0
+- **Permissions:** Allow / Ask / Disallow per action per profile replace off / read / write / risky. Old profiles keep what they had. Ask happens in VS Code, never by Claude in chat
+- **Libraries:** sync from another profile (all of it, or some functions with everything they need), snapshot, restore, delete, and rebuild ones left read-only
+- **Checks:** compile a function or directive with Epicor's own compiler without saving. Data directives are now checked while you type too
+- **BPMs:** create directives, copy one between profiles, list groups
+- **Kinetic-designer directives** (JSON bodies) can be read, pulled and pushed. They showed as having no code before
+- **Widget flows:** read any flow, push its code widgets, change its settings
+- **Layers:** create, rev, copy, compare and publish
+- **All Companies tenant ID** on each profile: new `PUBLISH` layers are stamped with it, V layers keep a real company
+- **BAQs:** list, read and run
+- Push refuses when Epicor changed since the pull, unless forced
+- Deleting a function also puts its local file away
+- Directive pushes no longer fail when Epicor sets the row's BitFlag
 
 ### 1.0.1
 - **Claude MCP:** `.mcpb` server now starts when Claude Desktop launches it (the `require.main` check failed under Desktop's Node, so the server never connected)

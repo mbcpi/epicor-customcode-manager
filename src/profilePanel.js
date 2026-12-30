@@ -6,13 +6,14 @@
 // up once, it's held here in memory until Save, and the page only ever sees
 // "set" / "not set" / "changes on save". Nothing is written until Save.
 //
-// claudeAccess is editable here on purpose: this panel is VS Code UI the user
+// The Claude permissions are editable here on purpose: this panel is VS Code UI the user
 // drives. The Claude bridge still can't change it (claudeOps.profileFields).
 
 const vscode = require("vscode");
 const path = require("path");
 const crypto = require("crypto");
 const { BRIDGE_FILE, REQUEST_DIR } = require("./claudeBridge");
+const { ACTIONS, permissionsOf, clean: cleanPermissions } = require("./permissions");
 
 const NAME_RE = /^[A-Za-z0-9_\-. ]+$/;
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -25,7 +26,7 @@ let current = null;
 class ProfilePanel {
     // deps: getProfiles, setProfiles, getActiveProfileName, setActiveProfileName,
     // getActiveCompany, setActiveCompany, activateProfile(name), profileSecretKey,
-    // profileRootNoPrompt, authTypeOf, CLAUDE_ACCESS_LEVELS, EpicorClient
+    // profileRootNoPrompt, authTypeOf, EpicorClient
     static open(context, deps, profileName) {
         if (current) {
             current.load(profileName || null);
@@ -80,9 +81,10 @@ class ProfilePanel {
         if (name && !p) throw new Error(`Profile "${name}" no longer exists.`);
         const draft = p ? JSON.parse(JSON.stringify(p)) : {
             name: "", serverUrl: "", username: "", companies: [],
-            autoPush: false, autoClean: false, claudeAccess: "off",
+            autoPush: false, autoClean: false,
         };
         draft.authType = d.authTypeOf(draft);
+        draft.permissions = permissionsOf(draft);
         const secrets = {};
         for (const kind of SECRET_KINDS) secrets[kind] = !!(await this.storedSecret(kind));
         const root = p ? d.profileRootNoPrompt(p.name) : null;
@@ -96,7 +98,7 @@ class ProfilePanel {
             draft,
             secrets,
             pending: this.pendingView(),
-            accessLevels: d.CLAUDE_ACCESS_LEVELS,
+            actions: ACTIONS,
             authState: p ? await d.auth.getAuthState(p) : { state: "n/a" },
             bridge: { file: BRIDGE_FILE, requestDir: root ? path.join(root, REQUEST_DIR) : null },
         });
@@ -147,7 +149,7 @@ class ProfilePanel {
                 return this.post({ type: "authState", authState: await this.deps.auth.getAuthState(p) });
             }
             case "applyAccessAll":
-                return this.applyAccessAll(m.level);
+                return this.applyAccessAll(m.permissions);
             case "revert":
                 this.pending = {};
                 return this.sendState();
@@ -156,22 +158,21 @@ class ProfilePanel {
         }
     }
 
-    // Writes claudeAccess on every saved profile right away (not on Save) after a
-    // modal confirm. Leaves the rest of the form, and any unsaved edits, alone.
-    async applyAccessAll(level) {
+    // Writes these switches on every saved profile right away (not on Save) after
+    // a modal confirm. Leaves the rest of the form, and any unsaved edits, alone.
+    async applyAccessAll(input) {
         const d = this.deps;
-        const lvl = (d.CLAUDE_ACCESS_LEVELS || []).find(l => l.value === level);
-        if (!lvl) return;
+        const permissions = cleanPermissions(input);
         const profiles = d.getProfiles();
         if (!profiles.length) throw new Error("No saved profiles yet.");
         const ok = await vscode.window.showWarningMessage(
-            `Set Claude access to "${level}" on all ${profiles.length} profiles?`,
-            { modal: true, detail: `${profiles.map(p => `${p.name}: ${p.claudeAccess || "off"} → ${level}`).join("\n")}` },
+            `Use these permissions on all ${profiles.length} profiles?`,
+            { modal: true, detail: `${ACTIONS.map(a => `${a.title}: ${permissions[a.key]}`).join("\n")}\n\n${profiles.map(p => p.name).join(", ")}` },
             "Apply to all");
         if (ok !== "Apply to all") return;
-        for (const p of profiles) p.claudeAccess = level;
+        for (const p of profiles) { p.permissions = { ...permissions }; delete p.claudeAccess; }
         await d.setProfiles(profiles);
-        this.post({ type: "accessApplied", level, count: profiles.length });
+        this.post({ type: "accessApplied", count: profiles.length });
     }
 
     async fetchCompanies(input, seed) {
@@ -262,9 +263,12 @@ function clean(input, base) {
     out.companies = Array.isArray(input.companies)
         ? Array.from(new Set(input.companies.map(c => String(c).trim()).filter(Boolean)))
         : [];
+    out.allCompaniesId = s(input.allCompaniesId);
+    if (!out.allCompaniesId) delete out.allCompaniesId;
     out.autoPush = !!input.autoPush;
     out.autoClean = !!input.autoClean;
-    out.claudeAccess = ["off", "read", "write", "risky"].includes(input.claudeAccess) ? input.claudeAccess : "off";
+    out.permissions = cleanPermissions(input.permissions);
+    delete out.claudeAccess; // what the switches replaced
     out.authType = input.authType === "entra" ? "entra" : "basic";
     for (const f of ENTRA_FIELDS) {
         if (out.authType === "entra") out[f] = s(input[f]);
@@ -279,6 +283,7 @@ function validate(p) {
     if (!/^https?:\/\/\S+$/.test(p.serverUrl)) return { field: "serverUrl", message: "Server URL must start with http:// or https://." };
     if (!p.username) return { field: "username", message: p.authType === "entra" ? "Epicor user ID is required." : "Username is required." };
     if (!p.companies.length) return { field: "companies", message: "At least one company." };
+    if (/[\s,]/.test(p.allCompaniesId || "")) return { field: "allCompaniesId", message: "All Companies tenant ID: one ID, no spaces or commas." };
     if (p.authType === "entra") {
         if (!GUID_RE.test(p.clientId)) return { field: "clientId", message: "Client ID must be a GUID." };
         if (!GUID_RE.test(p.tenantId) && !DOMAIN_RE.test(p.tenantId)) return { field: "tenantId", message: "Tenant must be a GUID or a domain." };
@@ -331,7 +336,8 @@ label.opt{display:flex;align-items:flex-start;padding:3px 0;cursor:pointer;line-
 .radio{display:flex;gap:22px;margin-top:2px}
 .opt .d{color:var(--vscode-descriptionForeground)}
 .access{margin:4px 0 10px}
-.access.bad{outline-offset:4px}
+.access{display:grid;grid-template-columns:minmax(200px,max-content) max-content;gap:5px 16px;align-items:center}
+.access select{min-width:110px}
 .box{border:1px solid var(--vscode-panel-border);padding:10px 12px;margin-bottom:14px}
 .box h3{margin:0 0 8px;font-size:13px}
 .status{font-size:12px;margin-left:6px}
@@ -362,6 +368,8 @@ code{font-family:var(--vscode-editor-font-family);font-size:12px;word-break:brea
     <div class="inline mt"><input type="text" id="seed" placeholder="Company to authenticate the lookup"><button class="b" id="fetchBtn">Fetch from server</button></div>
   </div>
   <div class="row" id="activeCoRow" hidden><label class="l" for="activeCo">Active company</label><select id="activeCo"></select></div>
+  <div class="row"><label class="l" for="allCompaniesId">All Companies tenant ID</label><input type="text" id="allCompaniesId" placeholder="T_12345 (optional)">
+    <div class="hint">The company Epicor stamps on all-company Kinetic layers. New PUBLISH layers get it; V layers keep a real company. Leave it empty to copy what the other layers use.</div></div>
   <div class="row">
     <label class="opt"><input type="checkbox" id="autoPush"><span>Auto-push to Epicor when a .cs file is saved</span></label>
     <label class="opt"><input type="checkbox" id="autoClean"><span>Delete the local .cs file when its tab is closed (only if fully saved)</span></label>
@@ -405,8 +413,9 @@ code{font-family:var(--vscode-editor-font-family);font-size:12px;word-break:brea
 <section id="integrations">
   <div class="box">
     <h3>Claude (EFx MCP server)</h3>
-    <label class="l">Access while this profile is active</label>
+    <div class="hint mb">What each action does while this profile is active. Ask shows a question in VS Code every time.</div>
     <div class="access" id="accessList"></div>
+    <div class="inline mb"><button class="b" data-all="allow">All Allow</button><button class="b" data-all="ask">All Ask</button><button class="b" data-all="disallow">All Disallow</button></div>
     <div class="inline mb"><button class="b" id="applyAllBtn">Apply to all profiles</button><span class="status muted" id="applyAllNote"></span></div>
     <div class="hint">Bridge file: <code id="bridgeFile"></code></div>
     <div class="hint">Request folder: <code id="reqDir"></code></div>
@@ -424,8 +433,8 @@ code{font-family:var(--vscode-editor-font-family);font-size:12px;word-break:brea
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const $ = id => document.getElementById(id);
-const FIELD_TAB = { name:"general", serverUrl:"general", companies:"general", seed:"general",
-  username:"auth", authUrl:"auth", password:"auth", apiKey:"auth", clientId:"auth", tenantId:"auth", scope:"auth", redirectUri:"auth", claudeAccess:"integrations" };
+const FIELD_TAB = { name:"general", serverUrl:"general", companies:"general", allCompaniesId:"general", seed:"general",
+  username:"auth", authUrl:"auth", password:"auth", apiKey:"auth", clientId:"auth", tenantId:"auth", scope:"auth", redirectUri:"auth", permissions:"integrations" };
 let S = null;            // last state from the extension
 let known = [];          // companies shown as checkboxes
 let checked = new Set();
@@ -445,7 +454,7 @@ function clearBad(){
 function markBad(field){
   if (!field) return;
   const el = $(field === "password" || field === "apiKey" ? "in-" + field
-    : field === "companies" ? "addCo" : field === "claudeAccess" ? "accessList" : field);
+    : field === "companies" ? "addCo" : field === "permissions" ? "accessList" : field);
   if (el) el.classList.add("bad");
   const tab = FIELD_TAB[field];
   if (tab){ const b = document.querySelector('.tab[data-tab="' + tab + '"]'); b.querySelector(".dot").hidden = false; showTab(tab); }
@@ -511,8 +520,9 @@ function collect(){
   return {
     name: $("name").value, serverUrl: $("serverUrl").value, username: $("username").value,
     companies: known.filter(c => checked.has(c)),
+    allCompaniesId: $("allCompaniesId").value,
     autoPush: $("autoPush").checked, autoClean: $("autoClean").checked,
-    claudeAccess: accessLevel(), authType: authType(),
+    permissions: permissions(), authType: authType(),
     clientId: $("clientId").value, tenantId: $("tenantId").value, scope: $("scope").value, redirectUri: $("redirectUri").value,
   };
 }
@@ -549,18 +559,22 @@ function renderProfileSel(){
   sel.value = S.isNew ? "__new__" : S.draft.name;
 }
 
-function accessLevel(){ const r = document.querySelector('input[name=access]:checked'); return r ? r.value : "off"; }
-function renderAccess(level){
+function permissions(){
+  const out = {};
+  document.querySelectorAll("#accessList select").forEach(s => { out[s.dataset.action] = s.value; });
+  return out;
+}
+function renderAccess(values){
   const box = $("accessList"); box.textContent = "";
-  for (const l of S.accessLevels){
-    const lab = document.createElement("label"); lab.className = "opt";
-    const r = document.createElement("input"); r.type = "radio"; r.name = "access"; r.value = l.value; r.checked = l.value === level;
-    r.addEventListener("change", () => { setDirty(true); $("applyAllNote").textContent = ""; });
-    const dash = l.label.indexOf(" — ");
-    const b = document.createElement("b"); b.textContent = dash > 0 ? l.label.slice(0, dash) : l.label;
-    const d = document.createElement("span"); d.className = "d"; d.textContent = dash > 0 ? " — " + l.label.slice(dash + 3) : "";
-    const t = document.createElement("span"); t.appendChild(b); t.appendChild(d);
-    lab.appendChild(r); lab.appendChild(t); box.appendChild(lab);
+  for (const a of S.actions){
+    const lab = document.createElement("label"); lab.textContent = a.title; lab.htmlFor = "perm-" + a.key;
+    const sel = document.createElement("select"); sel.id = "perm-" + a.key; sel.dataset.action = a.key;
+    for (const [v, t] of [["allow", "Allow"], ["ask", "Ask"], ["disallow", "Disallow"]]){
+      const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o);
+    }
+    sel.value = (values && values[a.key]) || "disallow";
+    sel.addEventListener("change", () => { setDirty(true); $("applyAllNote").textContent = ""; });
+    box.appendChild(lab); box.appendChild(sel);
   }
 }
 // Pull client_id / tenant / scope out of the Microsoft authorize URL Kinetic
@@ -604,18 +618,23 @@ $("signInBtn").addEventListener("click", () => {
   clearBad(); msg("Waiting for Microsoft sign-in…");
   vscode.postMessage({ type:"signIn" });
 });
-$("applyAllBtn").addEventListener("click", () => vscode.postMessage({ type:"applyAccessAll", level: accessLevel() }));
+$("applyAllBtn").addEventListener("click", () => vscode.postMessage({ type:"applyAccessAll", permissions: permissions() }));
+document.querySelectorAll("[data-all]").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#accessList select").forEach(s => { s.value = b.dataset.all; });
+  setDirty(true); $("applyAllNote").textContent = "";
+}));
 
 function render(){
   const d = S.draft;
   renderProfileSel();
   $("activeTag").hidden = !S.isActive;
   $("name").value = d.name || ""; $("serverUrl").value = d.serverUrl || ""; $("username").value = d.username || "";
+  $("allCompaniesId").value = d.allCompaniesId || "";
   $("autoPush").checked = !!d.autoPush; $("autoClean").checked = !!d.autoClean;
   document.querySelectorAll('input[name=authType]').forEach(r => r.checked = r.value === d.authType);
   $("clientId").value = d.clientId || ""; $("tenantId").value = d.tenantId || ""; $("scope").value = d.scope || "";
   $("redirectUri").value = d.redirectUri || "";
-  renderAccess(d.claudeAccess || "off"); $("applyAllNote").textContent = "";
+  renderAccess(d.permissions); $("applyAllNote").textContent = "";
   $("bridgeFile").textContent = S.bridge.file;
   $("reqDir").textContent = S.bridge.requestDir || "(set after the first save, once a storage location exists)";
   known = (d.companies || []).slice(); checked = new Set(known);
@@ -634,8 +653,8 @@ window.addEventListener("message", e => {
   else if (m.type === "switchCancelled"){ renderProfileSel(); }
   else if (m.type === "authState"){ S.authState = m.authState; renderSignIn(); msg(""); }
   else if (m.type === "accessApplied"){
-    $("applyAllNote").textContent = 'Applied "' + m.level + '" to ' + m.count + ' profiles.';
-    S.draft.claudeAccess = m.level; msg("");
+    $("applyAllNote").textContent = "Applied to " + m.count + " profiles.";
+    msg("");
   }
   else if (m.type === "error"){ msg(m.message, true); markBad(m.field); }
 });

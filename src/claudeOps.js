@@ -1,8 +1,12 @@
 "use strict";
-// Operations the Claude bridge can run. Each op: { level, needsClient?, run(args, ctx) }.
-// level: "read" | "write" | "risky" (see claudeBridge LEVELS). Ops never prompt,
-// except the profile-secret ops, which ask YOU for the password in VS Code so
-// it never passes through Claude.
+// Operations the Claude bridge can run:
+//   { action, needs?(args), libraries?(args), preview?, needsClient?, run(args, ctx) }
+// action: the switch it's judged by (permissions.js). needs: more switches, as
+// [{ action, profile? }]. libraries: what it changes, so the bridge can count
+// the promote switch when one is promoted. preview: args.preview only reads.
+// The bridge has already checked and asked by the time run() is called. Ops
+// never prompt, except the profile-secret ops, which ask YOU for the password
+// in VS Code so it never passes through Claude.
 
 const vscode = require("vscode");
 const fs = require("fs");
@@ -17,6 +21,9 @@ const { KineticMetaFXClient } = require("./kineticLayerClient");
 const layerContent = require("./layerContent");
 const kineticPreview = require("./kineticPreview");
 const auth = require("./auth");
+const { ACTIONS, permissionsOf } = require("./permissions");
+const baseVersions = require("./baseVersions");
+const { addOps } = require("./claudeOpsMore");
 
 const MAX_LIST = 500;
 const PROFILE_NAME_RE = /^[A-Za-z0-9_\-. ]+$/;
@@ -81,33 +88,28 @@ function buildOps(api) {
     }
     const DIRTY_MSG = "Open in VS Code with unsaved changes that differ from the file on disk — save or revert it first (pushing would overwrite one of the two).";
 
+    function refuseIfChanged(file, localCode, serverCode) {
+        if (!baseVersions.changedSince(profileRoot(), file, localCode, serverCode)) return;
+        throw new Error("Changed in Epicor since this file was pulled, so it wasn't pushed. Read the server copy, then pull again, or push with force: true to replace it");
+    }
+
     async function libraryState(libraryId) {
         const ts = await client().getLibrary(libraryId);
         const row = ts && ts.EfxLibrary && ts.EfxLibrary[0];
         if (!row) throw new Error(`Library ${libraryId} not found on server`);
         return { ts, row };
     }
-    // Promoted libraries come back Published + Frozen; Frozen without
-    // Published means locked in Epicor.
-    function needsDemoteError(libs, ctx) {
-        const e = new Error(`${libs.join(", ")} ${libs.length > 1 ? "are" : "is"} promoted to production. `
-            + (ctx.level === "risky"
-                ? "Ask the user whether to demote for this change. If yes, call again with allowDemote: true — it's demoted, changed, and re-promoted right after (callers of the library fail for those few seconds)."
-                : `Changing it means demoting, which needs Claude access "risky" on profile "${ctx.profile.name}" (it is "${ctx.level}").`));
-        e.needsDemote = libs;
-        return e;
-    }
-
-    // Runs fn(ts) with the library editable. A promoted library is demoted first
-    // (only with allowDemote and "risky") and always re-promoted afterwards,
-    // whether fn succeeded or not. Returns { value, demoted, repromoted, repromoteError }.
-    async function withEditableLibrary(libraryId, ctx, allowDemote, fn) {
+    // Runs fn(ts) with the library editable. Promoted libraries come back
+    // Published + Frozen: demoted first, always re-promoted afterwards, whether
+    // fn worked or not. Frozen without Published means locked in Epicor.
+    // Returns { value, demoted, repromoted, repromoteError }.
+    async function withEditableLibrary(libraryId, ctx, fn) {
         const { ts, row } = await libraryState(libraryId);
         if (!row.Published) {
-            if (row.Frozen) throw new Error(`${libraryId} is locked/frozen in Epicor (not promoted). Unfreeze it first.`);
+            if (row.Frozen) throw new Error(`${libraryId} is read-only (frozen) without being promoted. rebuild_library fixes that.`);
             return { value: await fn(ts), demoted: false };
         }
-        if (!allowDemote || ctx.level !== "risky") throw needsDemoteError([libraryId], ctx);
+        if (!ctx.allowDemote) throw new Error(`${libraryId} was promoted while this was running. Nothing was changed, so try again.`);
         await client().demoteFromProduction(libraryId);
         const info = { demoted: true, repromoted: false };
         let err = null;
@@ -224,7 +226,8 @@ function buildOps(api) {
     // ───────────────────────────── read ─────────────────────────────
 
     ops.status = {
-        level: "read", needsClient: false,
+        action: "read",
+        quiet: true, needsClient: false,
         async run(_args, ctx) {
             const p = ctx.profile;
             const a = await auth.getAuthState(p);
@@ -238,14 +241,14 @@ function buildOps(api) {
                 authState: a.state,
                 ...(a.account ? { signedInAs: a.account } : {}),
                 ...(a.state === "login-required" ? { hint: "Ask the user to run EFx: Sign In in VS Code. Claude can't sign in." } : {}),
-                claudeAccess: ctx.level,
+                permissions: permissionsOf(p),
                 profileFolder: api.profileRootNoPrompt(p.name),
             };
         },
     };
 
     ops.list_libraries = {
-        level: "read",
+        action: "read",
         async run() {
             const libs = await client().getLibraryList();
             return { count: libs.length, libraries: libs.map(l => pickRow(l)) };
@@ -253,7 +256,7 @@ function buildOps(api) {
     };
 
     ops.get_library = {
-        level: "read",
+        action: "read",
         async run(args) {
             const libraryId = idArg(args, "library");
             const { ts, row } = await libraryState(libraryId);
@@ -283,7 +286,7 @@ function buildOps(api) {
     };
 
     ops.get_function = {
-        level: "read",
+        action: "read",
         async run(args) {
             const libraryId = idArg(args, "library");
             const functionId = idArg(args, "function");
@@ -299,7 +302,7 @@ function buildOps(api) {
     };
 
     ops.search_functions = {
-        level: "read",
+        action: "read",
         async run(args) {
             const query = str(args, "query");
             const corpus = await getCorpus(client(), !!args.refresh);
@@ -317,7 +320,7 @@ function buildOps(api) {
     };
 
     ops.pull = {
-        level: "read",
+        action: "read",
         async run(args) {
             const dir = efxDir();
             const policy = args.overwrite ? "overwrite" : "keep";
@@ -353,7 +356,7 @@ function buildOps(api) {
     };
 
     ops.list_bpm = {
-        level: "read",
+        action: "read",
         async run(args) {
             const source = bpmSourceArg(args);
             const filter = String(args.filter || "").toLowerCase();
@@ -391,7 +394,7 @@ function buildOps(api) {
     };
 
     ops.pull_directive = {
-        level: "read",
+        action: "read",
         async run(args) {
             const source = bpmSourceArg(args);
             const method = str(args, "method");
@@ -418,17 +421,11 @@ function buildOps(api) {
     };
 
     ops.compare = {
-        level: "read",
-        async run(args, ctx) {
+        action: "read",
+        needs: args => [args.profileA, args.profileB].map(profile => ({ action: "read", profile })),
+        async run(args) {
             const profileA = str(args, "profileA");
             const profileB = str(args, "profileB");
-            for (const name of [profileA, profileB]) {
-                const p = api.getProfiles().find(x => x.name === name);
-                if (!p) throw new Error(`Profile "${name}" not found`);
-                if (!ctx.atLeast(ctx.levelOf(p), "read") || ctx.levelOf(p) === "off") {
-                    throw new Error(`Claude access for profile "${name}" is off — compare needs at least read on both profiles.`);
-                }
-            }
             const [cA, cB] = await Promise.all([makeProfileClient(profileA, args.companyA), makeProfileClient(profileB, args.companyB)]);
             const kind = args.kind || "functions";
             if (kind === "bpm") {
@@ -467,7 +464,9 @@ function buildOps(api) {
     // ───────────────────────────── write ─────────────────────────────
 
     ops.push_functions = {
-        level: "write",
+        action: "push",
+        needs: args => (args.force ? [{ action: "overwrite" }] : []),
+        libraries: args => (Array.isArray(args.functions) ? args.functions : []).map(f => String((f && f.library) || "")),
         async run(args, ctx) {
             const list = Array.isArray(args.functions) ? args.functions : [];
             if (!list.length) throw new Error('"functions" must be a non-empty array of { library, function }');
@@ -487,13 +486,6 @@ function buildOps(api) {
                 results.push({ ok: false, libraryId, functionId, message, errors: [message], diagnostics: [], ...extra });
             const node = (libraryId, functionId) => ({ libraryId, func: { FunctionID: functionId } });
 
-            // Ask once, up front, for every promoted library in the request.
-            const promoted = [];
-            for (const libraryId of byLib.keys()) {
-                try { const st = await libraryState(libraryId); if (st.row.Published) promoted.push(libraryId); } catch { /* reported below */ }
-            }
-            if (promoted.length && (!args.allowDemote || ctx.level !== "risky")) throw needsDemoteError(promoted, ctx);
-
             const demoted = [], repromoted = [];
             const pushLibrary = async (libraryId, fns, ts) => {
                 const codeItems = [], flowItems = [];
@@ -505,6 +497,11 @@ function buildOps(api) {
                     if (!fnRow) { fail(libraryId, functionId, `Function ${functionId} not found on server`); continue; }
                     const desc = efxBody_1.describeBody(fnRow.Body);
                     if (desc.unparsedFlow) { fail(libraryId, functionId, "Widget body this extension can't read — refusing to overwrite it"); continue; }
+                    if (!args.force) {
+                        const local = api.stripGeneratedHeaderInfo(fs.readFileSync(filePath, "utf-8")).content;
+                        const server = desc.kind === "flow" ? (desc.flow.codeNodes.length === 1 ? desc.flow.codeNodes[0].code : null) : desc.code;
+                        try { if (server !== null) refuseIfChanged(filePath, local, server); } catch (e) { fail(libraryId, functionId, e.message); continue; }
+                    }
                     // Back up the server version before touching it.
                     if (desc.kind === "flow") fs.writeFileSync(backupPath(ctx, libraryId, `${functionId}.body`), String(fnRow.Body || ""), "utf-8");
                     else fs.writeFileSync(backupPath(ctx, libraryId, `${functionId}.cs`), EpicorClient.extractCode(fnRow.Body).code || "", "utf-8");
@@ -542,6 +539,7 @@ function buildOps(api) {
                                 const cached = api.pulledTablesets.get(libraryId);
                                 const cf = cached && (cached.EfxFunction || []).find(f => f.FunctionID === it.functionId);
                                 if (cf && row) cf.Body = row.Body;
+                                api.recordBase(it.filePath, it.code);
                                 results.push({ ok: true, libraryId, functionId: it.functionId, message: `Verified save of ${libraryId}.${it.functionId} (batch of ${items.length})`, errors: [], diagnostics: [] });
                             }
                         }
@@ -567,7 +565,7 @@ function buildOps(api) {
             };
             for (const [libraryId, fns] of byLib) {
                 try {
-                    const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote, ts => pushLibrary(libraryId, fns, ts));
+                    const info = await withEditableLibrary(libraryId, ctx, ts => pushLibrary(libraryId, fns, ts));
                     if (info.demoted) demoted.push(libraryId);
                     if (info.repromoted) repromoted.push(libraryId);
                     if (info.repromoteError) notes.push(info.repromoteError);
@@ -591,7 +589,8 @@ function buildOps(api) {
     };
 
     ops.push_directives = {
-        level: "write",
+        action: "push",
+        needs: args => (args.force ? [{ action: "overwrite" }] : []),
         async run(args, ctx) {
             const files = Array.isArray(args.files) ? args.files : [];
             if (!files.length) throw new Error('"files" must be a non-empty array of paths relative to the profile folder (as returned by pull_directive)');
@@ -608,6 +607,9 @@ function buildOps(api) {
                     const ts = await bpm().getBpmMethod(source, mapping.bpmMethodCode);
                     const row = (ts && ts.BpDirective || []).find(d => d.DirectiveID === mapping.directiveId);
                     if (!row) throw new Error(`Directive ${mapping.directiveId} not found on ${mapping.bpmMethodCode}`);
+                    if (!args.force && !mapping.isWidgetCode) {
+                        refuseIfChanged(abs, api.stripGeneratedHeaderInfo(fs.readFileSync(abs, "utf-8")).content, bpmClient_1.extractBpmCode(row.Body).code);
+                    }
                     fs.writeFileSync(backupPath(ctx, "BPM", api.bpmMethodDirName(mapping.bpmMethodCode), `${mapping.directiveId}.body.xml`), String(row.Body || ""), "utf-8");
                     if (mapping.isWidgetCode) {
                         const w = await api.pushWidgetCodeFile(abs, mapping);
@@ -634,12 +636,13 @@ function buildOps(api) {
     };
 
     ops.new_function = {
-        level: "write",
+        action: "create",
+        libraries: args => [String(args.library || "")],
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const functionId = idArg(args, "function");
             const sigs = sigArgs(args.signatures);
-            const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote, async ts => {
+            const info = await withEditableLibrary(libraryId, ctx, async ts => {
                 if ((ts.EfxFunction || []).some(f => f.FunctionID === functionId)) throw new Error(`${libraryId}.${functionId} already exists`);
                 return api.coreCreateFunction(libraryId, functionId, args.description || "", sigs);
             });
@@ -671,23 +674,40 @@ function buildOps(api) {
     }
 
     ops.delete_function = {
-        level: "write",
+        action: "delete",
+        libraries: args => [String(args.library || "")],
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const functionId = idArg(args, "function");
-            const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote, async ts => {
+            const info = await withEditableLibrary(libraryId, ctx, async ts => {
                 const f = (ts.EfxFunction || []).find(x => x.FunctionID === functionId);
                 if (!f) throw new Error(`${libraryId}.${functionId} not found`);
                 fs.writeFileSync(backupPath(ctx, libraryId, `${functionId}.body`), String(f.Body || ""), "utf-8");
                 fs.writeFileSync(backupPath(ctx, libraryId, `${functionId}.signatures.json`), JSON.stringify(signaturesOf(ts, functionId), null, 2), "utf-8");
                 await api.coreDeleteFunction(libraryId, functionId);
             });
-            return withDemoteInfo({ backupFolder: backupDirs.get(ctx.id), summary: `deleted ${libraryId}.${functionId}` }, info, libraryId);
+            // The function is gone from Epicor: move its local file to the
+            // backup so it can't be pushed back by accident.
+            const local = path.join(efxDir(), libraryId, `${functionId}.cs`);
+            let localFile = "none";
+            if (fs.existsSync(local)) {
+                const doc = openDoc(local);
+                if (doc && doc.isDirty) localFile = `kept, it has unsaved changes in VS Code: ${local}`;
+                else {
+                    try {
+                        fs.renameSync(local, backupPath(ctx, libraryId, `${functionId}.cs`));
+                        localFile = "moved to backupFolder";
+                    } catch (e) {
+                        localFile = `still there (${e.message}): ${local}`;
+                    }
+                }
+            }
+            return withDemoteInfo({ backupFolder: backupDirs.get(ctx.id), localFile, summary: `deleted ${libraryId}.${functionId}` }, info, libraryId);
         },
     };
 
     ops.new_library = {
-        level: "write",
+        action: "create",
         async run(args) {
             const libraryId = idArg(args, "library");
             const libs = await client().getLibraryList();
@@ -698,36 +718,39 @@ function buildOps(api) {
     };
 
     ops.add_reference = {
-        level: "write",
+        action: "push",
+        libraries: args => [String(args.library || "")],
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const kind = str(args, "kind");
             const value = idArg(args, "value");
-            const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote,
+            const info = await withEditableLibrary(libraryId, ctx,
                 () => api.coreAddReference(libraryId, kind, value, { updatable: !!args.updatable, mode: args.mode }));
             return withDemoteInfo({ diagnostics: info.value, summary: `added ${kind} reference ${value} to ${libraryId}` }, info, libraryId);
         },
     };
 
     ops.set_table_updatable = {
-        level: "write",
+        action: "push",
+        libraries: args => [String(args.library || "")],
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const tableId = idArg(args, "table");
             if (typeof args.updatable !== "boolean") throw new Error('"updatable" must be true or false');
-            const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote,
+            const info = await withEditableLibrary(libraryId, ctx,
                 () => api.coreSetTableUpdatable(libraryId, tableId, args.updatable));
             return withDemoteInfo({ summary: `${tableId} in ${libraryId} set to ${args.updatable ? "updatable" : "read-only"}` }, info, libraryId);
         },
     };
 
     ops.save_signatures = {
-        level: "write",
+        action: "push",
+        libraries: args => [String(args.library || "")],
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const functionId = idArg(args, "function");
             const sigs = sigArgs(args.signatures || []);
-            const info = await withEditableLibrary(libraryId, ctx, !!args.allowDemote, async ts => {
+            const info = await withEditableLibrary(libraryId, ctx, async ts => {
                 if (!(ts.EfxFunction || []).some(f => f.FunctionID === functionId)) throw new Error(`${libraryId}.${functionId} not found`);
                 fs.writeFileSync(backupPath(ctx, libraryId, `${functionId}.signatures.json`), JSON.stringify(signaturesOf(ts, functionId), null, 2), "utf-8");
                 await client().saveSignatures(libraryId, functionId, sigs);
@@ -739,7 +762,7 @@ function buildOps(api) {
     };
 
     ops.regenerate_library = {
-        level: "write",
+        action: "push",
         async run(args) {
             const libraryId = idArg(args, "library");
             const res = await client().regenerateLibrary(libraryId);
@@ -753,7 +776,7 @@ function buildOps(api) {
     };
 
     ops.execute_function = {
-        level: "write",
+        action: "execute",
         async run(args, ctx) {
             const libraryId = idArg(args, "library");
             const functionId = idArg(args, "function");
@@ -772,21 +795,21 @@ function buildOps(api) {
     };
 
     ops.switch_profile = {
-        level: "write", needsClient: false,
+        action: "read",
+        on: args => args.profile, needsClient: false,
         async run(args, ctx) {
             const name = str(args, "profile");
             const target = api.getProfiles().find(p => p.name === name);
             if (!target) throw new Error(`Profile "${name}" not found`);
-            if (ctx.levelOf(target) === "off") throw new Error(`Claude access for "${name}" is off — enable it in VS Code (EFx: Manage Profiles → Edit) first.`);
             await api.activateProfile(name);
             if (api.getActiveProfileName() !== name || !client()) throw new Error(`Could not activate "${name}" (no stored password?)`);
             if (args.company) await api.applyActiveCompany(String(args.company));
-            return { activeProfile: name, activeCompany: api.getActiveCompany(), claudeAccess: ctx.levelOf(target), summary: `switched to ${name} / ${api.getActiveCompany()}` };
+            return { activeProfile: name, activeCompany: api.getActiveCompany(), permissions: permissionsOf(target), summary: `switched to ${name} / ${api.getActiveCompany()}` };
         },
     };
 
     ops.switch_company = {
-        level: "write",
+        action: "read",
         async run(args, ctx) {
             const company = str(args, "company");
             if (!(ctx.profile.companies || []).includes(company)) throw new Error(`Company "${company}" is not in profile "${ctx.profile.name}"`);
@@ -796,11 +819,15 @@ function buildOps(api) {
         },
     };
 
-    // Profile management. claudeAccess is never settable from here — new
-    // profiles start at "off" and only the VS Code profile editor can raise it.
+    // Profile management. Permissions are never settable from here: new profiles
+    // start with everything on Disallow. The server URL isn't either, because the
+    // stored password would go wherever it points.
     function profileFields(args, base) {
-        if ("claudeAccess" in args) throw new Error("claudeAccess can only be changed in VS Code (EFx: Manage Profiles → Edit Profile).");
+        if ("claudeAccess" in args || "permissions" in args) throw new Error("Permissions can only be changed in VS Code (EFx: Manage Profiles)");
         const p = { ...base };
+        if (args.serverUrl !== undefined && base.serverUrl && String(args.serverUrl).replace(/\/+$/, "") !== base.serverUrl) {
+            throw new Error("The server URL can only be changed in VS Code (EFx: Manage Profiles)");
+        }
         if (args.serverUrl !== undefined) {
             if (!/^https?:\/\/\S+$/.test(String(args.serverUrl))) throw new Error("serverUrl must start with http:// or https://");
             p.serverUrl = String(args.serverUrl).replace(/\/+$/, "");
@@ -809,6 +836,11 @@ function buildOps(api) {
         if (args.companies !== undefined) {
             if (!Array.isArray(args.companies) || !args.companies.length) throw new Error("companies must be a non-empty array");
             p.companies = args.companies.map(String);
+        }
+        if (args.allCompaniesId !== undefined) {
+            p.allCompaniesId = String(args.allCompaniesId).trim();
+            if (/[\s,]/.test(p.allCompaniesId)) throw new Error("allCompaniesId is one ID, no spaces or commas");
+            if (!p.allCompaniesId) delete p.allCompaniesId;
         }
         if (args.autoPush !== undefined) p.autoPush = !!args.autoPush;
         if (args.autoClean !== undefined) p.autoClean = !!args.autoClean;
@@ -829,13 +861,13 @@ function buildOps(api) {
     }
 
     ops.create_profile = {
-        level: "write", needsClient: false,
+        action: "profiles", needsClient: false,
         async run(args) {
             const name = str(args, "name");
             if (!PROFILE_NAME_RE.test(name)) throw new Error("Profile name: letters, numbers, space, dash, dot, underscore");
             const profiles = api.getProfiles();
             if (profiles.some(p => p.name === name)) throw new Error(`Profile "${name}" already exists`);
-            const draft = profileFields(args, { name, serverUrl: "", username: "", companies: [], autoPush: false, autoClean: false, claudeAccess: "off" });
+            const draft = profileFields(args, { name, serverUrl: "", username: "", companies: [], autoPush: false, autoClean: false, permissions: Object.fromEntries(ACTIONS.map(a => [a.key, "disallow"])) });
             if (!draft.serverUrl || !draft.username || !draft.companies.length) throw new Error("serverUrl, username and companies are required");
             const entra = auth.authTypeOf(draft) === "entra";
             let password = null;
@@ -851,14 +883,15 @@ function buildOps(api) {
             return {
                 profile: { ...draft },
                 summary: entra
-                    ? `created Entra profile ${name} — the user signs in with EFx: Sign In (Claude access off until enabled in VS Code)`
-                    : `created profile ${name} (Claude access off until you enable it in VS Code)`,
+                    ? `created Entra profile ${name} — the user signs in with EFx: Sign In, and sets its permissions in VS Code`
+                    : `created profile ${name} The user sets its permissions in VS Code`,
             };
         },
     };
 
     ops.update_profile = {
-        level: "write", needsClient: false,
+        action: "profiles",
+        on: args => args.name, needsClient: false,
         async run(args) {
             const name = str(args, "name");
             const profiles = api.getProfiles();
@@ -886,13 +919,14 @@ function buildOps(api) {
                 if (newName !== name) await api.setActiveProfileName(newName);
                 await api.activateProfile(newName);
             }
-            const { claudeAccess, ...shown } = next;
+            const { claudeAccess, permissions, ...shown } = next;
             return { profile: shown, summary: `updated profile ${newName}` + (needsPassword ? " — Basic auth has no password stored yet; use set_profile_secret" : "") };
         },
     };
 
     ops.delete_profile = {
-        level: "write", needsClient: false,
+        action: "profiles",
+        on: args => args.name, needsClient: false,
         async run(args) {
             const name = str(args, "name");
             if (api.getActiveProfileName() === name) throw new Error("Can't delete the active profile — switch_profile to another one first.");
@@ -906,7 +940,8 @@ function buildOps(api) {
     };
 
     ops.set_profile_secret = {
-        level: "write", needsClient: false,
+        action: "profiles",
+        on: args => args.name, needsClient: false,
         async run(args) {
             const name = str(args, "name");
             const kind = args.kind === "apiKey" ? "apiKey" : "password";
@@ -954,8 +989,14 @@ function buildOps(api) {
     const layerRowOf = async (mfx, app, layer) => layerContent.findLayerRow(await mfx.getLayers(app), layer);
 
     ops.list_layers = {
-        level: "read",
+        action: "read",
         async run(args) {
+            if (!args.app) {
+                const apps = (await (await metafx()).listApps())
+                    .map(a => ({ app: a.Id, subType: a.SubType, layers: (a.Layers || []).filter(l => l.TypeCode === "KNTCCustLayer" && !l.SystemFlag).map(l => l.LayerName).filter(Boolean) }))
+                    .filter(a => a.layers.length);
+                return { count: apps.length, apps };
+            }
             const app = segArg(args, "app");
             const rows = await (await metafx()).getLayers(app);
             return {
@@ -969,7 +1010,7 @@ function buildOps(api) {
     };
 
     ops.get_layer = {
-        level: "read",
+        action: "read",
         async run(args) {
             const app = segArg(args, "app");
             const layer = segArg(args, "layer");
@@ -999,7 +1040,8 @@ function buildOps(api) {
     };
 
     ops.save_layer = {
-        level: "write",
+        action: "layers",
+        needs: args => (args.force ? [{ action: "overwrite" }] : []),
         async run(args, ctx) {
             const app = segArg(args, "app");
             const layer = segArg(args, "layer");
@@ -1036,7 +1078,7 @@ function buildOps(api) {
     }
 
     ops.preview_layer = {
-        level: "read", needsClient: false,
+        action: "read", needsClient: false,
         async run(args) {
             const app = segArg(args, "app");
             const layer = segArg(args, "layer");
@@ -1060,7 +1102,7 @@ function buildOps(api) {
     const ACTION_TYPES = new Set(["click", "dblclick", "type", "key", "scroll", "reload", "wait"]);
 
     ops.live_open = {
-        level: "read", needsClient: false,
+        action: "read", needsClient: false,
         async run(args) {
             const app = segArg(args, "app");
             const layer = segArg(args, "layer");
@@ -1074,7 +1116,8 @@ function buildOps(api) {
     };
 
     ops.live_input = {
-        level: "read", needsClient: false,
+        action: "read",
+        quiet: true, needsClient: false,
         async run(args) {
             const viewId = str(args, "viewId");
             if (!VIEW_RE.test(viewId)) throw new Error("Bad viewId");
@@ -1087,7 +1130,8 @@ function buildOps(api) {
     };
 
     ops.live_close = {
-        level: "read", needsClient: false,
+        action: "read",
+        quiet: true, needsClient: false,
         async run(args) {
             const viewId = str(args, "viewId");
             return { closed: kineticPreview.liveClose(viewId) };
@@ -1095,7 +1139,7 @@ function buildOps(api) {
     };
 
     ops.open_preview = {
-        level: "read", needsClient: false,
+        action: "read", needsClient: false,
         async run(args) {
             const app = segArg(args, "app");
             const layer = segArg(args, "layer");
@@ -1106,10 +1150,10 @@ function buildOps(api) {
         },
     };
 
-    // ───────────────────────────── risky ─────────────────────────────
+    // ───────────────────────────── promote ─────────────────────────────
 
     ops.promote_library = {
-        level: "risky",
+        action: "promote",
         async run(args) {
             const libraryId = idArg(args, "library");
             await client().promoteToProduction(libraryId);
@@ -1119,7 +1163,7 @@ function buildOps(api) {
     };
 
     ops.demote_library = {
-        level: "risky",
+        action: "promote",
         async run(args) {
             const libraryId = idArg(args, "library");
             await client().demoteFromProduction(libraryId);
@@ -1128,6 +1172,11 @@ function buildOps(api) {
         },
     };
 
+    addOps(ops, {
+        api, client, bpm, efxDir, profileRoot, backupPath, backupFolder: ctx => backupDirs.get(ctx.id) || null,
+        str, idArg, segArg, intArg, bpmSourceArg, resolveInRoot, relToRoot, dirtyConflict, DIRTY_MSG, refuseIfChanged,
+        withEditableLibrary, withDemoteInfo, makeProfileClient, metafx,
+    });
     return ops;
 }
 

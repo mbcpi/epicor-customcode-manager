@@ -699,6 +699,7 @@ function activate(context) {
                     "",
                 ].filter(l => l !== "").join("\n");
                 fs.writeFileSync(filePath, header.replace(/\s*$/, "") + "\n\n" + code, "utf-8");
+                recordBase(filePath, code);
                 fileMap.set(normalizeFsPath(filePath), { libraryId, functionId, widgetNodeId });
                 // Open in editor.
                 const doc = await vscode.workspace.openTextDocument(filePath);
@@ -790,6 +791,7 @@ function activate(context) {
             const filePath = pathOf(f);
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             fs.writeFileSync(filePath, f.content, "utf-8");
+            recordBase(filePath, stripGeneratedHeader(f.content));
             if (f.pushable) fileMap.set(normalizeFsPath(filePath), { libraryId: f.libraryId, functionId: f.functionId, widgetNodeId: f.widgetNodeId });
         }
         return { written: files, skipped };
@@ -908,11 +910,14 @@ function activate(context) {
         let filePath;
         let lastErrors = [];
         let lastDiagnostics = [];
-        const outcome = (ok, message) => ({
-            ok, libraryId, functionId, message,
-            errors: ok ? [] : (lastErrors.length ? lastErrors : [message]),
-            diagnostics: lastDiagnostics,
-        });
+        const outcome = (ok, message) => {
+            if (ok && filePath) recordBaseFromFile(filePath);
+            return {
+                ok, libraryId, functionId, message,
+                errors: ok ? [] : (lastErrors.length ? lastErrors : [message]),
+                diagnostics: lastDiagnostics,
+            };
+        };
         if (!client) {
             return outcome(false, "EFx: Not connected");
         }
@@ -1365,7 +1370,23 @@ function activate(context) {
             async () => {
                 try {
                     await coreDeleteFunction(libraryId, functionId);
-                    vscode.window.showInformationMessage(`EFx: Deleted ${libraryId}.${functionId} ✓ (local .cs file, if any, was left in place)`);
+                    // Trash the local copy too, so it can't be pushed back by accident.
+                    let note = "";
+                    const root = profileRootNoPrompt(getActiveProfileName());
+                    const local = root && path.join(root, "Libraries", libraryId, `${functionId}.cs`);
+                    if (local && fs.existsSync(local)) {
+                        const open = vscode.workspace.textDocuments.find(d => normalizeFsPath(d.uri.fsPath) === normalizeFsPath(local));
+                        if (open && open.isDirty) note = " (local file kept, it has unsaved changes)";
+                        else {
+                            try {
+                                await vscode.workspace.fs.delete(vscode.Uri.file(local), { useTrash: true });
+                                note = " (local file moved to Trash)";
+                            } catch (e) {
+                                note = ` (local file is still there: ${e.message})`;
+                            }
+                        }
+                    }
+                    vscode.window.showInformationMessage(`EFx: Deleted ${libraryId}.${functionId} ✓${note}`);
                 } catch (err) {
                     vscode.window.showErrorMessage(`EFx: Delete function failed: ${err.message}`);
                 }
@@ -1942,6 +1963,7 @@ function activate(context) {
                 if (saved && cachedTableset && cachedFunc) {
                     cachedFunc.Body = newBody;
                 }
+                if (saved) recordBase(filePath, code);
 
                 const uri = vscode.Uri.file(filePath);
 
@@ -2060,7 +2082,20 @@ function activate(context) {
             vscode.window.showWarningMessage("EFx: Storage location not set — cannot open widget code.");
             return;
         }
+        const { filePath, functionDefinition } = await writeWidgetFile(arg, profileRoot, true);
+        const doc = await vscode.workspace.openTextDocument(filePath);
+        await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+        vscode.window.showInformationMessage(`Widget "${arg.label}" opened — save to push it back to Epicor.`);
 
+        if (functionDefinition) {
+            scheduleBpmValidation(filePath, fileMap.get(normalizeFsPath(filePath)));
+        }
+    }));
+
+    // One widget's C# as a scratch file. Shared by the command above and the
+    // Claude bridge. Without overwrite, a file holding different code is kept.
+    async function writeWidgetFile(arg, profileRoot, overwrite) {
+        const meta = arg.meta;
         const safe = v => String(v || "").replace(/[^a-zA-Z0-9_\-. ]/g, "_");
         const isBpm = meta.kind === "bpm";
         const ownerDir = isBpm
@@ -2071,12 +2106,10 @@ function activate(context) {
 
         // BPM widget code gets the same live syntax checking pulled directives get.
         let functionDefinition = null;
-        // buildFunctionDefinition only describes BO methods — data/UBAQ directives skip validation.
-        if (isBpm && bpmClientInst && (meta.source || "BO") === "BO") {
+        if (isBpm && bpmClientInst && meta.source !== "DQ") {
             try {
-                const tableset = await bpmClientInst.getBpmMethod("BO", meta.bpMethodCode);
-                const method = tableset?.BpMethod?.[0];
-                if (method) functionDefinition = bpmClient_1.buildFunctionDefinition(method, tableset?.BpArgument || []);
+                const source = meta.source || "BO";
+                functionDefinition = bpmClient_1.definitionFor(source, await bpmClientInst.getBpmMethod(source, meta.bpMethodCode), meta.directiveId);
             } catch {
                 // Validation is a bonus — never block opening the code on it.
             }
@@ -2104,8 +2137,14 @@ function activate(context) {
         // (and therefore pushed) yet.
         const openDirty = vscode.workspace.textDocuments.find(
             d => normalizeFsPath(d.uri.fsPath) === normalizeFsPath(filePath) && d.isDirty);
-        if (!openDirty) {
+        let kept = !!openDirty;
+        if (!kept && !overwrite && fs.existsSync(filePath)) {
+            const local = stripGeneratedHeader(fs.readFileSync(filePath, "utf-8"));
+            kept = efxBody_1.normalizeCode(local) !== efxBody_1.normalizeCode(arg.code);
+        }
+        if (!kept) {
             fs.writeFileSync(filePath, header.join("\n") + "\n" + (arg.code || ""), "utf-8");
+            recordBase(filePath, arg.code || "");
         }
 
         fileMap.set(normalizeFsPath(filePath), {
@@ -2121,15 +2160,8 @@ function activate(context) {
             directiveType: meta.directiveType,
             functionDefinition,
         });
-
-        const doc = await vscode.workspace.openTextDocument(filePath);
-        await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
-        vscode.window.showInformationMessage(`Widget "${arg.label}" opened — save to push it back to Epicor.`);
-
-        if (functionDefinition) {
-            scheduleBpmValidation(filePath, fileMap.get(normalizeFsPath(filePath)));
-        }
-    }));
+        return { filePath, functionDefinition, kept };
+    }
 
     // Writes a pulled directive's code file + fileMap entry. Shared by the pull
     // command and the Claude bridge. Returns { filePath, typeLabel, functionDefinition }.
@@ -2156,16 +2188,11 @@ function activate(context) {
         ].join('\n');
 
         fs.writeFileSync(filePath, header + code, 'utf-8');
+        recordBase(filePath, code);
 
-        // Store mapping for push + validation. buildFunctionDefinition only
-        // describes BO methods — data/UBAQ directives skip validation.
-        let functionDefinition = null;
-        if (source === 'BO') {
-            const tableset = await bpmClientInst.getBpmMethod('BO', directive.BpMethodCode);
-            const method = tableset?.BpMethod?.[0];
-            const args = tableset?.BpArgument || [];
-            functionDefinition = method ? bpmClient_1.buildFunctionDefinition(method, args) : null;
-        }
+        // Store mapping for push + validation. UBAQ directives can't be checked.
+        const functionDefinition = source === 'DQ' ? null
+            : bpmClient_1.definitionFor(source, await bpmClientInst.getBpmMethod(source, directive.BpMethodCode), directive.DirectiveID);
 
         fileMap.set(normalizeFsPath(filePath), {
             libraryId: '__BPM__',
@@ -2234,14 +2261,7 @@ function activate(context) {
     async function corePushDirective(filePath, mapping) {
         const fileContent = stripGeneratedHeader(fs.readFileSync(filePath, 'utf-8'));
         const source = mapping.source || 'BO';
-        // Get fresh raw tableset, inject new code, set RowMod U on the target directive
-        const rawTableset = await bpmClientInst.getBpmMethodRaw(source, mapping.bpmMethodCode);
-        const updatedRaw = bpmClient_1.updateRawBpmDirective(rawTableset, mapping.directiveId, fileContent);
-        // Validate JSON before sending
-        JSON.parse(`{"ds":${updatedRaw}}`);
-        const result = await bpmClientInst.updateBpmRaw(updatedRaw);
-        const errs = (result?.returnObj?.BpMessageSvc || []).filter(m => m.Severity > 1);
-        if (errs.length) throw new Error(errs.map(e => e.Message).join('; '));
+        await bpmClientInst.saveBody(source, mapping.bpmMethodCode, mapping.directiveId, body => bpmClient_1.replaceBpmCode(body, fileContent));
         // Verify against the server copy
         const ts = await bpmClientInst.getBpmMethod(source, mapping.bpmMethodCode);
         const row = (ts?.BpDirective || []).find(d => d.DirectiveID === mapping.directiveId);
@@ -2249,6 +2269,7 @@ function activate(context) {
         if (saved === null || efxBody_1.normalizeCode(saved) !== efxBody_1.normalizeCode(fileContent)) {
             throw new Error('BPM push verification failed: server directive code does not match the file.');
         }
+        recordBase(filePath, fileContent);
     }
     // ── BPM: Push Directive Code ──
     context.subscriptions.push(vscode.commands.registerCommand("efx.bpm.pushDirective", async (node) => {
@@ -2632,7 +2653,7 @@ function activate(context) {
         resolveMapping, pushWidgetCodeFile,
         pushFunctionCommand: node => vscode.commands.executeCommand("efx.pushFunction", node, true),
         buildLibraryFiles, writePulledFiles, collectAllLibraryFiles,
-        writeDirectiveFile, corePushDirective,
+        writeDirectiveFile, corePushDirective, writeWidgetFile, recordBase,
         coreCreateFunction, coreDeleteFunction, coreCreateLibrary, coreAddReference, coreSetTableUpdatable,
         efxDiagnostics, pulledTablesets, clearSearchCache,
     };
@@ -2643,7 +2664,7 @@ function activate(context) {
 // ─────────────────────────────────────────────────────────────────────────────
 //
 // Settings:
-//   efx.profiles        — array of { name, serverUrl, username, companies[],
+//   efx.profiles        — array of { name, serverUrl, username, companies[], allCompaniesId?,
 //                          authType?: "basic" | "entra" (missing = basic),
 //                          clientId?, tenantId?, scope? (entra only, not secrets) }
 //   efx.activeProfile   — name of current profile
@@ -2694,7 +2715,6 @@ function openProfilePanel(context, profileName) {
         getActiveCompany, setActiveCompany,
         activateProfile: name => activateProfile(context, name),
         profileSecretKey, profileRootNoPrompt, authTypeOf,
-        CLAUDE_ACCESS_LEVELS,
         EpicorClient: epicorClient_1.EpicorClient,
         auth: auth_1,
     }, profileName);
@@ -3008,15 +3028,7 @@ async function runProfileEditor(context, draft, isNew) {
     if (autoCleanPick === undefined) return false;
     draft.autoClean = autoCleanPick.value;
 
-    // Step 9: what Claude (via the EFx MCP server) may do while this profile is active.
-    // Only settable here — the Claude bridge can never change it.
-    const accessPick = await vscode.window.showQuickPick(
-        CLAUDE_ACCESS_LEVELS.map(l => ({ ...l, description: (draft.claudeAccess || "off") === l.value ? "current" : "" })),
-        { placeHolder: "Claude access for this profile (EFx MCP server)", ignoreFocusOut: true }
-    );
-    if (accessPick === undefined) return false;
-    draft.claudeAccess = accessPick.value;
-
+    // Claude's permissions are set in the profile editor (EFx: Manage Profiles).
     return true;
 }
 // Asks basic vs entra; for entra also clientId / tenantId / scope. None of these
@@ -3076,13 +3088,6 @@ async function promptAuthFields(draft) {
     draft.scope = scope.trim();
     return true;
 }
-const CLAUDE_ACCESS_LEVELS = [
-    { label: "Off — Claude can't use this profile", value: "off" },
-    { label: "Read — list, search, pull, compare", value: "read" },
-    { label: "Read + write — push, create/delete, references, signatures, execute, profiles", value: "write" },
-    { label: "Read + write + risky — also promote/demote libraries", value: "risky" },
-];
-
 // Resolves the company list for a profile draft.
 // On new profiles → asks for a default/seed company, fetches the list, multi-selects.
 // On edits → offers re-fetch, multi-select from existing, or manual entry.
@@ -3447,6 +3452,14 @@ function hostFromWidgetMeta(meta) {
     return createEfxHost(client, meta.libraryId, meta.functionId);
 }
 
+const baseVersions = require("./baseVersions");
+function recordBase(filePath, serverCode) {
+    baseVersions.record(profileRootNoPrompt(getActiveProfileName()), filePath, serverCode);
+}
+function recordBaseFromFile(filePath) {
+    try { recordBase(filePath, stripGeneratedHeader(fs.readFileSync(filePath, "utf-8"))); } catch { /* best effort */ }
+}
+
 async function pushWidgetCodeFile(filePath, mapping) {
     const host = hostFromWidgetMeta(mapping.widgetMeta);
     if (!host) {
@@ -3459,6 +3472,7 @@ async function pushWidgetCodeFile(filePath, mapping) {
         async () => {
             try {
                 await pushNodeCode(host, mapping.nodeId, content);
+                recordBase(filePath, content);
                 vscode.window.showInformationMessage(`${host.heading}: widget "${mapping.nodeId}" saved.`);
                 if (mapping.widgetMeta.kind === 'efx') {
                     treeProvider.invalidateCache(mapping.widgetMeta.libraryId);
@@ -3494,13 +3508,8 @@ async function resolveMapping(filePath) {
         const source = bpmClient_1.bpmSourceOf({ Source: fields['Source'] });
         const directiveType = bpmClient_1.directiveTypeFromLabel(source, fields['Type']);
         try {
-            let functionDefinition = null;
-            if (source === 'BO') {
-                const tableset = await bpmClientInst.getBpmMethod('BO', bpmMethodCode);
-                const method = tableset?.BpMethod?.[0];
-                const args = tableset?.BpArgument || [];
-                functionDefinition = method ? bpmClient_1.buildFunctionDefinition(method, args) : null;
-            }
+            const functionDefinition = source === 'DQ' ? null
+                : bpmClient_1.definitionFor(source, await bpmClientInst.getBpmMethod(source, bpmMethodCode), directiveId);
             const mapping = { libraryId: '__BPM__', functionId: directiveId, bpmMethodCode, source, directiveId, directiveType, isBpm: true, functionDefinition };
             if (widgetCodeId) {
                 mapping.isWidgetCode = true;

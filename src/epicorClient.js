@@ -37,6 +37,7 @@ exports.EpicorClient = void 0;
 const https = __importStar(require("https"));
 const http = __importStar(require("http"));
 const { withAuthRetry } = require("./authRetry");
+const bigJson = require("./bigJson");
 
 class EpicorClient {
     constructor(config) {
@@ -261,6 +262,64 @@ class EpicorClient {
             throw new Error(errors.map(d => (typeof d === 'object' ? d.Message || JSON.stringify(d) : String(d))).join('; '));
         }
         return { diagnostics: diagnostics || [] };
+    }
+
+    // GetLibrary with SysRevIDs kept exact, for saving back or snapshotting.
+    async getLibraryExact(libraryId) {
+        const v = bigJson.parse(await this.getLibraryRaw(libraryId));
+        const ts = v.returnObj || v;
+        if (!ts?.EfxLibrary?.[0]) throw new Error(`Library ${libraryId} not found on server`);
+        return ts;
+    }
+
+    // Save a whole tableset. Returns { errors: [text], diagnostics }.
+    async applyExact(tableset) {
+        const { diagnostics } = await this.applyChangesRaw(bigJson.stringify(tableset));
+        const list = diagnostics || [];
+        return {
+            diagnostics: list,
+            errors: list.filter(d => (typeof d === 'object' ? (d.Severity ?? 2) >= 2 : /\berror\b/i.test(String(d))))
+                .map(d => (typeof d === 'object' ? [d.Code, d.Message].filter(Boolean).join(': ') || JSON.stringify(d) : String(d))),
+        };
+    }
+
+    async uninstallLibrary(libraryId) {
+        const res = await this.request(this.getDesignerUrl('UninstallLibrary'), { libraryId });
+        return (res?.returnObj?.BOUpdError || []).map(e => e.ErrorText).filter(Boolean);
+    }
+
+    // ── BAQs (read-only) ──
+    async listBaqs() {
+        const base = this.config.serverUrl.replace(/\/$/, '');
+        const out = new Map();
+        for (let skip = 0; ;) {
+            const res = await this.requestGet(`${base}/api/v2/odata/${this.config.company}/Ice.BO.DynamicQuerySvc/DynamicQueries`
+                + `?$select=QueryID,Description,Updatable&$orderby=QueryID,Company&$top=500&$skip=${skip}`);
+            if (!Array.isArray(res?.value)) throw new Error('The BAQ list came back in an unexpected shape');
+            const before = out.size;
+            for (const r of res.value) if (r.QueryID && !out.has(r.QueryID)) out.set(r.QueryID, r);
+            const more = res['@odata.nextLink'] || res['odata.nextLink'] || res.value.length >= 500;
+            // A page with nothing new would loop forever.
+            if (!res.value.length || !more || out.size === before) break;
+            skip += res.value.length;
+        }
+        return [...out.values()];
+    }
+
+    async getBaq(queryID) {
+        const base = this.config.serverUrl.replace(/\/$/, '');
+        const res = await this.request(`${base}/api/v2/odata/${this.config.company}/Ice.BO.DynamicQuerySvc/GetByID`, { queryID });
+        const ds = res?.returnObj;
+        if (ds?.DynamicQuery?.[0]?.QueryID !== queryID) throw new Error(`BAQ ${queryID} not found`);
+        return ds;
+    }
+
+    async runBaq(queryID, params, top) {
+        const base = this.config.serverUrl.replace(/\/$/, '');
+        const qs = Object.entries(params || {}).map(([k, v]) => `&${encodeURIComponent(k)}=${encodeURIComponent(v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v)}`).join('');
+        const res = await this.requestGet(`${base}/api/v2/odata/${this.config.company}/BaqSvc/${encodeURIComponent(queryID)}/Data?$top=${top}${qs}`);
+        if (!Array.isArray(res?.value)) throw new Error('The BAQ answer had no rows array');
+        return res.value;
     }
 
     async promoteToProduction(libraryId) {

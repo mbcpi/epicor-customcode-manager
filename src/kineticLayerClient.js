@@ -227,7 +227,7 @@ class KineticMetaFXClient {
             id: viewId,
             properties: {
                 deviceType: deviceType || "Desktop",
-                layers: [layerDescription],
+                layers: layerDescription ? [layerDescription] : [], // none = the app itself
                 baseAppVersion: 0,
                 layerVersion: 0,
                 mode: "AppStudio",
@@ -337,10 +337,12 @@ class KineticMetaFXClient {
         return result?.returnObj;
     }
 
-    // SaveApp with a request that's already built (layerContent.toSaveRequest).
+    // SaveApp / PublishApp with a request that's already built (layerContent.js).
     // Epicor can answer 200 with an error payload, so surface that too.
-    async saveAppRequest(request) {
-        const result = await this._call("SaveApp", { request });
+    async saveAppRequest(request) { return this._sendApp("SaveApp", request); }
+    async publishAppRequest(request) { return this._sendApp("PublishApp", request); }
+    async _sendApp(method, request) {
+        const result = await this._call(method, { request });
         const errMsg = result && typeof result === "object"
             && (result.error?.message || result.ErrorMessage || result.returnObj?.ErrorMessage);
         if (errMsg) throw new Error(errMsg);

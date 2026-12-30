@@ -6,17 +6,20 @@ the MCP calls.
 
 ## Ops
 
-| op | level | does |
+| op | switch | does |
 |---|---|---|
 | `list_layers` | read | GetLayers for one app (unpublished included) |
 | `get_layer` | read | GetApp (AppStudio mode) → `<profile>/KineticLayers/<app>/<layer>.json` |
-| `save_layer` | write | that file → SaveApp as a draft (`WIP: true`). Server copy backed up first |
+| `save_layer` | layers | that file → SaveApp as a draft (`WIP: true`). Server copy backed up first |
 | `preview_layer` | read | headless Chrome opens the App Studio preview URL for the draft → PNG |
 | `open_preview` | read | same page, signed in, in a visible Chrome window to click around |
 | `show_live_preview` → `live_open` | read | live, clickable preview inline in the chat (MCP App) |
 | `live_input` / `live_close` | read | view-only: replay clicks/keys/scroll, return a JPEG frame / close |
-
-Publishing stays out of scope. When it comes, it's its own `risky` op.
+| `new_layer` | layers | the app as it is now (GetApp with no layer) → SaveApp with `IsNew`, as a draft |
+| `rev_layer` | layers | an existing layer's content under a new name, as a draft |
+| `apply_layer` | layers | a layer's content from another profile → an existing layer here, as a draft |
+| `compare_layers` | read | which layers differ between two profiles, or one layer's content |
+| `publish_layer` | publish | the saved draft → PublishApp (`WIP: false`), then read back |
 
 ## Boundary
 

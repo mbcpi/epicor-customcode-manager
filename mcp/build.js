@@ -39,7 +39,7 @@ const manifest = {
     name: "epicor-efx-manager",
     display_name: "Epicor EFx Manager",
     version: pkg.version,
-    description: "Let Claude list, search, pull, compare and push Epicor Kinetic EFx functions and BPM directives through the Epicor EFx Manager VS Code extension. The extension makes every Epicor call; this server never sees credentials.",
+    description: "Let Claude work with Epicor Kinetic EFx libraries, BPM directives, layers and BAQs through the Epicor EFx Manager VS Code extension. The extension makes every Epicor call; this server never sees credentials.",
     author: { name: "Micah Bragg" },
     repository: { type: "git", url: ext.repository.url },
     homepage: ext.repository.url.replace(/\.git$/, "") + "#using-with-claude-mcp-server",
@@ -50,11 +50,11 @@ const manifest = {
         mcp_config: { command: "node", args: ["${__dirname}/server/index.js"], env: {} },
     },
     tools: [
-        { name: "list_profiles", description: "Profiles configured in the EFx extension and their Claude access level." },
+        { name: "list_profiles", description: "Profiles configured in the EFx extension and what each one allows." },
         { name: "check_update", description: "Check GitHub Releases for a newer EFx MCP server." },
         { name: "install_update", description: "Download the newest EFx MCP .mcpb and open it so Claude Desktop can install it." },
         ...TOOLS.filter(t => !(t.meta && t.meta.ui && t.meta.ui.visibility && !t.meta.ui.visibility.includes("model")))
-            .map(t => ({ name: t.name, description: t.description.replace(/\s*\[needs Claude access: \w+\]$/, "") })),
+            .map(t => ({ name: t.name, description: t.description })),
     ],
     tools_generated: false,
     compatibility: { platforms: ["darwin", "win32", "linux"], runtimes: { node: ">=18.0.0" } },
